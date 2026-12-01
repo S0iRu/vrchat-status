@@ -169,7 +169,28 @@ function formatUtc(iso) {
 }
 
 // 段落単位で辞書・テンプレートを照合。一致しなければ null
-function translateParagraph(paragraph) {
+// 本文が "this region" のようにリージョン名を省略している場合に、
+// 影響コンポーネント(優先)またはタイトル末尾の "(JP)" 等からリージョンを補う
+function inferRegions(context) {
+  if (!context) return [];
+
+  const fromComponents = (context.components || [])
+    .map((c) => REGION_LABELS[(c.name || "").normalize("NFC").trim().toLowerCase()])
+    .filter(Boolean);
+  if (fromComponents.length > 0) return [...new Set(fromComponents)];
+
+  const m = (context.name || "").match(/\(([^)]+)\)\s*$/);
+  if (!m) return [];
+  const fromTitle = m[1]
+    .split(/\s*(?:,|\/|&|\band\b)\s*/i)
+    .map((part) => REGION_LABELS[part.trim().toLowerCase()])
+    .filter(Boolean);
+  return [...new Set(fromTitle)];
+}
+
+const REGION_DEMONSTRATIVE_RE = /^(?:this|that|these|those|affected|the affected)$/;
+
+function translateParagraph(paragraph, context) {
   const collapsed = paragraph.trim().replace(/\s+/g, " ");
 
   const hit = BODY_PHRASE_MAP.get(normalizeText(collapsed));
@@ -178,7 +199,14 @@ function translateParagraph(paragraph) {
   const m = collapsed.match(REGION_TEMPLATE_RE);
   if (m) {
     if (m[1]) {
-      return `上流プロバイダーのネットワーク接続問題により、${regionLabel(m[1])}リージョンのインスタンスでタイムアウトやパフォーマンス低下が発生する可能性があります。`;
+      const named = m[1].trim().replace(/\s+regions$/i, "");
+      let region = regionLabel(named);
+      if (REGION_DEMONSTRATIVE_RE.test(named.toLowerCase())) {
+        // "this region" 等: 本文にリージョン名が無いので文脈から補う。分からなければ「該当リージョン」
+        const inferred = inferRegions(context);
+        region = inferred.length > 0 ? inferred.join("、") : "該当";
+      }
+      return `上流プロバイダーのネットワーク接続問題により、${region}リージョンのインスタンスでタイムアウトやパフォーマンス低下が発生する可能性があります。`;
     }
     return "上流プロバイダーのネットワーク接続問題により、インスタンスでタイムアウトやパフォーマンス低下が発生する可能性があります。";
   }
@@ -203,6 +231,12 @@ function buildTranslationContext(context) {
 
   if (context.name) lines.push(`Incident title: ${context.name}`);
   if (context.status) lines.push(`Incident status: ${context.status}`);
+  const componentNames = (context.components || []).map((c) => c.name).filter(Boolean);
+  if (componentNames.length > 0) {
+    lines.push(
+      `Affected components: ${componentNames.join("; ")}. If the text says "this region" or similar without naming it, name the affected region explicitly in the translation.`
+    );
+  }
   if (context.status === "scheduled") {
     let schedule = "The maintenance has NOT started yet.";
     if (context.scheduledFor) {
@@ -275,7 +309,7 @@ async function translateBody(body, env, context) {
   if (!body) return "";
 
   const paragraphs = body.trim().split(/\n\s*\n/);
-  const translated = paragraphs.map(translateParagraph);
+  const translated = paragraphs.map((p) => translateParagraph(p, context));
 
   if (translated.every((t) => t !== null)) {
     return translated.join("\n\n");
@@ -330,6 +364,7 @@ async function buildStatusPageEmbed(payload, env) {
     status,
     scheduledFor: incident.scheduled_for,
     scheduledUntil: incident.scheduled_until,
+    components: incident.components || [],
   };
   let description = (await translateBody(latestBody, env, translationContext)) || "詳細情報なし";
   if (description.length > 2000) {
