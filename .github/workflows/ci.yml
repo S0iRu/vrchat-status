@@ -30,3 +30,15 @@ jobs:
 
       - name: 構文チェック
         run: python -m compileall -q .
+
+      # Cloudflare Worker (JavaScript) の構文チェック。ES モジュール構文を自動判定させるため Node 24 を使う
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Worker の構文チェック
+        run: |
+          for f in worker/*.js; do
+            echo "node --check $f"
+            node --check "$f"
+          done
