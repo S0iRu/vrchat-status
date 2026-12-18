@@ -60,6 +60,11 @@ Webhook 通知は以下の日本語化処理を行います。
 - **メンテナンス予定時間**: メンテナンス通知では開始〜終了の時間帯を Discord タイムスタンプ記法（`<t:...:f>` / `<t:...:R>`）で表示。閲覧者のタイムゾーン（日本なら JST）・言語で自動表示され、相対表示（「○時間後」等）は自動更新される
 - **原文の併記**: embed 末尾の「以下原文」フィールドに英語のインシデント名・ステータス・本文をまとめて表示
 
+再送による重複通知を防ぐため、次の対策をしています。
+
+- **即時応答**: Statuspage は 30 秒以内に 2xx が返らないと配信失敗とみなして同じ Webhook を再送します。そのため受信したらすぐ 200 を返し、翻訳と Discord 送信は応答後（`ctx.waitUntil`）に行います。応答後の処理は約 30 秒で打ち切られるので、AI 翻訳は 20 秒でタイムアウトし、間に合わなければ英語原文で送ります
+- **重複送信の抑止**: 同じ更新（インシデント ID + 更新 ID）は 1 回だけ送ります。送信済みの記録は KV（7 日間保持）に残します。KV 未設定時は同じインスタンス内のメモリだけで判定するため、取りこぼしがあり得ます
+
 #### `worker/health-monitor.js`（現在停止中）
 
 ヘルスチェック専用の Worker です。Cron Trigger で `https://api.vrchat.cloud/api/1/config` を定期的に ping し、ダウン・レスポンス遅延（5秒超）を検知します。誤報を抑制するヒステリシス機構を備え、状態管理に KV を使用します。
@@ -107,13 +112,19 @@ Webhook 通知は以下の日本語化処理を行います。
 
 #### 1. Worker のデプロイ
 
-```bash
-npx wrangler deploy worker/index.js
-```
+本番の Worker は Cloudflare ダッシュボードで管理しています（Worker 名: `vrchat-status-webhook`。リポジトリに `wrangler.toml` はありません）。
+
+1. ダッシュボード → Workers & Pages → `vrchat-status-webhook` →「コードを編集する」
+2. エディタの `worker.js` の中身を、このリポジトリの `worker/index.js` の内容で置き換える
+3. 右上の「デプロイ」を押す
+
+変数・シークレット・バインディングは Worker 側に保存されているので、コードを差し替えても消えません。
+
+> `npx wrangler deploy worker/index.js` は `wrangler.toml` が無いため Worker 名を聞かれ、そのまま進めると**別の新しい Worker が作られてしまいます**（本番は更新されず、設定も引き継がれない）。使わないでください。
 
 #### 2. 環境変数の設定
 
-Cloudflare ダッシュボードまたは `wrangler.toml` で `DISCORD_WEBHOOK_URL` を設定してください。
+ダッシュボード → 対象 Worker → 設定 → 変数とシークレット で `DISCORD_WEBHOOK_URL` を設定してください。
 
 #### 3. シークレットパスの設定（推奨・偽装 POST 対策）
 
@@ -128,7 +139,7 @@ Worker の URL は認証なしで POST を受け付けるため、URL を知っ�
 2. Cloudflare にシークレットとして登録する
 
 ```bash
-npx wrangler secret put WEBHOOK_SECRET
+npx wrangler secret put WEBHOOK_SECRET --name vrchat-status-webhook
 ```
 
 （またはダッシュボード → 対象 Worker → Settings → Variables and Secrets で `WEBHOOK_SECRET` を追加）
@@ -148,6 +159,15 @@ npx wrangler secret put WEBHOOK_SECRET
 2. 「Add」→「Workers AI」を選択し、変数名を `AI` に設定
 
 未設定でも動作します（その場合、辞書に無い文は英語のまま表示）。Workers AI は無料プランでも1日 10,000 ニューロンの無料枠があり、本用途では十分です。無料枠超過時は課金されずリクエストが拒否され、英語原文表示にフォールバックします。
+
+#### 5. KV バインディングの設定（推奨・重複通知の抑止用）
+
+Statuspage の再送で同じ通知が複数回届くのを確実に防ぐため、KV を設定します。
+
+1. Cloudflare ダッシュボード → Storage & Databases → KV で名前空間を作成（名前は任意。例: `vrchat-status-notified`）
+2. 対象 Worker → Settings → Bindings →「Add」→「KV namespace」を選択し、変数名を `KV`、名前空間に 1 で作ったものを指定
+
+未設定でも動作しますが、重複判定は同じインスタンス内のメモリだけになります。
 
 ## ローカル実行
 
@@ -183,7 +203,7 @@ python main.py
 | `DISCORD_WEBHOOK_URL` | Discord Webhook URL |
 | `WEBHOOK_SECRET` | 受信パスのシークレット（推奨。設定時は `/hook/<シークレット>` のみ受け付け） |
 | `AI` | Workers AI（任意。辞書に無い本文の機械翻訳用） |
-| `KV` | ヘルスチェック状態の永続化（health-monitor.js 使用時のみ） |
+| `KV` | index.js: 送信済み通知の記録（推奨。再送による重複通知の抑止）／ health-monitor.js: ヘルスチェック状態の永続化 |
 
 ## 今後の拡張予定
 

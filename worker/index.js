@@ -1,5 +1,5 @@
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (request.method !== "POST") {
       return new Response("VRChat Status Webhook Receiver", { status: 200 });
     }
@@ -13,28 +13,101 @@ export default {
       }
     }
 
+    let payload;
     try {
-      const payload = await request.json();
-      const embed = await buildStatusPageEmbed(payload, env);
-
-      if (!embed) {
-        return new Response("No actionable event", { status: 200 });
-      }
-
-      const discordPayload = { embeds: [embed] };
-      await sendToDiscord(env.DISCORD_WEBHOOK_URL, discordPayload);
-      return new Response("OK", { status: 200 });
+      payload = await request.json();
     } catch (err) {
-      console.error("Webhook handler error:", err);
-      return new Response("Internal error", { status: 500 });
+      return new Response("Invalid JSON", { status: 400 });
     }
+
+    // Statuspage は 30 秒以内に 2xx が返らないと配信失敗とみなして同じ Webhook を再送する。
+    // 翻訳(AI)と Discord 送信は時間がかかるので、先に 200 を返してから裏で処理する。
+    ctx.waitUntil(
+      handleStatusPageWebhook(payload, env).catch((err) => console.error("Webhook handler error:", err))
+    );
+    return new Response("OK", { status: 200 });
   },
 };
+
+async function handleStatusPageWebhook(payload, env) {
+  const incident = payload && (payload.incident || payload);
+  if (!incident || !incident.name) return; // コンポーネント単体の更新などは対象外
+
+  // 再送などで同じ更新が複数回届いても、通知は 1 回だけにする
+  const key = dedupeKey(incident);
+  if (await alreadyNotified(key, env)) {
+    console.log(`Duplicate webhook skipped: ${key}`);
+    return;
+  }
+  // 処理中に再送が届いた場合にも二重送信しないよう、送信前に記録する
+  await markNotified(key, env);
+
+  let ok = false;
+  try {
+    const embed = await buildStatusPageEmbed(payload, env);
+    if (!embed) return;
+    ok = await sendToDiscord(env.DISCORD_WEBHOOK_URL, { embeds: [embed] });
+  } finally {
+    // 失敗した場合は記録を消して、次の再送で送れるようにする
+    if (!ok) await unmarkNotified(key, env);
+  }
+}
+
+// --- 重複通知の抑止 ---
+// KV バインディング(変数名 KV)があれば KV に記録する。無い場合は同一インスタンス内のメモリのみで判定する
+// (再送は同じインスタンスに届くことが多いが、確実ではない)。
+const NOTIFIED_TTL_SECONDS = 7 * 24 * 60 * 60;
+const recentlyNotified = new Map();
+
+function dedupeKey(incident) {
+  const latest = (incident.incident_updates || [])[0];
+  const updatePart = latest && latest.id ? latest.id : `${incident.status || ""}:${incident.updated_at || ""}`;
+  return `notified:${incident.id || incident.name}:${updatePart}`;
+}
+
+async function alreadyNotified(key, env) {
+  const now = Date.now();
+  for (const [k, expires] of recentlyNotified) {
+    if (expires <= now) recentlyNotified.delete(k);
+  }
+  if (recentlyNotified.has(key)) return true;
+  if (env.KV) {
+    try {
+      return (await env.KV.get(key)) !== null;
+    } catch (err) {
+      console.error("KV get error:", err);
+    }
+  }
+  return false;
+}
+
+async function markNotified(key, env) {
+  recentlyNotified.set(key, Date.now() + NOTIFIED_TTL_SECONDS * 1000);
+  if (env.KV) {
+    try {
+      await env.KV.put(key, "1", { expirationTtl: NOTIFIED_TTL_SECONDS });
+    } catch (err) {
+      console.error("KV put error:", err);
+    }
+  }
+}
+
+async function unmarkNotified(key, env) {
+  recentlyNotified.delete(key);
+  if (env.KV) {
+    try {
+      await env.KV.delete(key);
+    } catch (err) {
+      console.error("KV delete error:", err);
+    }
+  }
+}
 
 // --- Statuspage Webhook 用 ---
 
 // const TRANSLATION_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 const TRANSLATION_MODEL = "@cf/qwen/qwen3.8-27b";
+const AI_TIMEOUT_MS = 20000;
 
 const IMPACT_COLORS = {
   none: 0x2ecc71,
@@ -267,7 +340,13 @@ async function translateWithAI(text, env, context) {
   if (!env || !env.AI) return null;
 
   try {
-    const result = await env.AI.run(TRANSLATION_MODEL, {
+    // 応答後の裏処理(waitUntil)は約 30 秒で打ち切られるため、AI 翻訳には上限時間を設ける。
+    // 間に合わなければ英語原文にフォールバックする
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`AI translation timed out (${AI_TIMEOUT_MS}ms)`)), AI_TIMEOUT_MS);
+    });
+    const result = await Promise.race([env.AI.run(TRANSLATION_MODEL, {
       messages: [
         {
           role: "system",
@@ -280,7 +359,7 @@ async function translateWithAI(text, env, context) {
       max_tokens: 1024,
       max_completion_tokens: 1024,
       reasoning_effort: "low",
-    });
+    }), timeout]).finally(() => clearTimeout(timer));
 
     const content = result?.choices?.[0]?.message?.content;
     const raw =
