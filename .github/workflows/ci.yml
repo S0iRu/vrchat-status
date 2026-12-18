@@ -13,23 +13,13 @@ concurrency:
 
 jobs:
   check:
-    name: インストール・構文チェック
+    name: Worker 構文チェック
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.15'
-
-      - name: 依存関係のインストール
-        run: pip install -r requirements.txt
-
-      - name: 構文チェック
-        run: python -m compileall -q .
 
       # Cloudflare Worker (JavaScript) の構文チェック。ES モジュール構文を自動判定させるため Node 24 を使う
       - uses: actions/setup-node@v7
