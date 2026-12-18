@@ -93,5 +93,5 @@ CPU 制限（無料 10ms/呼び出し）も JSON パース中心なら問題な�
 ## 関連する保留事項
 
 - `WEBHOOK_SECRET`（偽装POST対策）: コードは実装済み。2026-07-10 の購読復活を受けて、シークレット付きURLでの再購読とセットで**設定を実行する**（旧購読は VRChat 側で削除済みのため、後始末は不要）
-- GitHub Actions ポーリング（`main.py` / `check_status.yml`）: 2026-05-25 から手動無効化中。本計画を実装した場合は完全に役割を失うため、リポジトリ整理時に削除を検討
-- `worker/health-monitor.js`: 本計画とは無関係（VRChat API の死活監視）。停止中のまま
+- GitHub Actions ポーリング（`main.py` / `check_status.yml`）: 2026-05-25 から手動無効化。2026-12-18 に main から削除し、`backup/legacy-notifiers` ブランチに退避済み
+- `worker/health-monitor.js`: 本計画とは無関係（VRChat API の死活監視）。停止中のため 2026-12-18 に main から削除し、`backup/legacy-notifiers` ブランチに退避済み
