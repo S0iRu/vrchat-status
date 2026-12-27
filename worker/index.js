@@ -223,15 +223,24 @@ const BODY_PHRASES = [
 const BODY_PHRASE_MAP = new Map(BODY_PHRASES.map(([en, ja]) => [normalizeText(en), ja]));
 
 // リージョン名だけが変わる頻出テンプレート文
+// m[1]: リージョン名、m[2]: 「周辺のインスタンスも含む」旨の付加句、m[3]: 「他リージョンと比べて」の付加句
+// m[1] は未知の言い回しも拾い得るため、必ず resolveRegions() で検証してから使う
 const REGION_TEMPLATE_RE =
-  /^we're observing upstream provider network connectivity issues with our realtime servers which may result in timeouts and degraded performance across instances(?: hosted in (?:the )?(.+?)(?: region)?)?\.?$/i;
+  /^we're observing upstream provider network connectivity issues with our realtime servers which may result in timeouts and degraded performance across instances(?: hosted in (?:the )?(.+?)(?: regions?)?( along with those local to (?:this|that|the) region)?(,? compared to other regions)?)?\.?$/i;
 
 function normalizeText(text) {
   return text.trim().replace(/\s+/g, " ").replace(/[.!]+$/, "").toLowerCase();
 }
 
-function regionLabel(name) {
-  return REGION_LABELS[name.trim().toLowerCase()] || name;
+// "US West and US East" 等を統一表示の配列にする。未知の名前が混ざっていれば null
+function parseRegionNames(text) {
+  const lookup = (name) => REGION_LABELS[name.normalize("NFC").trim().toLowerCase().replace(/^the /, "")];
+
+  const whole = lookup(text);
+  if (whole) return [whole];
+
+  const labels = text.split(/\s*(?:,\s*and\b|,|\/|&|\band\b)\s*/i).map(lookup);
+  return labels.every(Boolean) ? [...new Set(labels)] : null;
 }
 
 function formatUtc(iso) {
@@ -261,7 +270,19 @@ function inferRegions(context) {
   return [...new Set(fromTitle)];
 }
 
-const REGION_DEMONSTRATIVE_RE = /^(?:this|that|these|those|affected|the affected)$/;
+const REGION_DEMONSTRATIVE_RE = /^(?:this|that|these|those|affected|the affected)$/i;
+
+// テンプレートから拾ったリージョン部分を表示名にする。
+// リージョン名と確認できない文字列なら null(英語混じりの訳を出さず AI 翻訳に回すため)
+function resolveRegions(named, context) {
+  if (REGION_DEMONSTRATIVE_RE.test(named)) {
+    // "this region" 等: 本文にリージョン名が無いので文脈から補う。分からなければ「該当リージョン」
+    const inferred = inferRegions(context);
+    return inferred.length > 0 ? inferred.join("、") : "該当";
+  }
+  const regions = parseRegionNames(named);
+  return regions && regions.join("、");
+}
 
 function translateParagraph(paragraph, context) {
   const collapsed = paragraph.trim().replace(/\s+/g, " ");
@@ -272,14 +293,11 @@ function translateParagraph(paragraph, context) {
   const m = collapsed.match(REGION_TEMPLATE_RE);
   if (m) {
     if (m[1]) {
-      const named = m[1].trim().replace(/\s+regions$/i, "");
-      let region = regionLabel(named);
-      if (REGION_DEMONSTRATIVE_RE.test(named.toLowerCase())) {
-        // "this region" 等: 本文にリージョン名が無いので文脈から補う。分からなければ「該当リージョン」
-        const inferred = inferRegions(context);
-        region = inferred.length > 0 ? inferred.join("、") : "該当";
-      }
-      return `上流プロバイダーのネットワーク接続問題により、${region}リージョンのインスタンスでタイムアウトやパフォーマンス低下が発生する可能性があります。`;
+      const region = resolveRegions(m[1], context);
+      if (!region) return null;
+      const scope = m[2] ? "リージョンおよびその周辺のインスタンスで" : "リージョンのインスタンスで";
+      const comparison = m[3] ? "、他のリージョンと比べて" : "";
+      return `上流プロバイダーのネットワーク接続問題により、${region}${scope}${comparison}タイムアウトやパフォーマンス低下が発生する可能性があります。`;
     }
     return "上流プロバイダーのネットワーク接続問題により、インスタンスでタイムアウトやパフォーマンス低下が発生する可能性があります。";
   }
